@@ -1,111 +1,162 @@
-"""Shared sampling strategies for Parkinson's ASR fine-tuning.
+#!/usr/bin/env python3
+"""Shared speaker-first sampling for Parkinson's ASR fine-tuning.
 
-Only TRAIN metadata is used. This module never loads audio or rewrites a manifest.
-`train_rows[i]` must refer to the same recording as `train_dataset[i]`.
+Both strategies use the SAME hierarchy and category policy:
 
-Strategies:
-- continuous: implemented by the E4 owner (alpha-based difficulty weighting)
-- hard_threshold: TODO for the other team member
+    Category -> Speaker -> Recording
+
+1. Choose category c with probability q[c].
+2. Choose a speaker s among speakers with eligible recordings in c.
+   - continuous: probability proportional to a smoothed, capped WER weight.
+   - hard_threshold: choose hard/other with 50%/50%, then a speaker
+     uniformly within the selected group and category.
+3. Choose uniformly among the eligible recordings for (s, c).
+
+The three-stage procedure is represented by ONE per-recording probability
+vector, which is compatible with torch.utils.data.WeightedRandomSampler.
+The returned vector is aligned exactly with the input train_rows order.
+
+Only TRAIN speaker zero-shot WER is used. This module never reads audio,
+modifies manifests, or accesses validation/test speaker difficulty.
+
+Requirements for hard_threshold:
+    * Hard speakers are the top ceil(hard_fraction * S) TRAIN speakers by WER.
+    * Every configured category must have both hard and other speakers.
+      Otherwise the requested category quotas AND 50/50 conditional group
+      proportions are infeasible, so we raise instead of silently relaxing.
+
+The public API (load_speaker_wer_csv, calculate_probabilities, build_sampler)
+remains compatible with the current fine-tuning-pipeline/train.py.
 """
-
-
-
 
 from __future__ import annotations
 
 import csv
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Mapping, Sequence
 
 
-
+DEFAULT_HARD_FRACTION = 0.25
+DEFAULT_HARD_MASS = 0.50
 
 
 def load_speaker_wer_csv(path: str | Path) -> dict[str, float]:
-    """Read the team's TRAIN-only difficulty CSV.
+    """Load TRAIN speaker WER as fractions, not percent values.
 
-    Required columns: speaker_id, difficulty_wer_percent.
-    Converts WER percentages to fractions: 15 (%) -> 0.15.
-    Confirm separately that the CSV really comes from TRAIN zero-shot inference.
+    Required CSV columns: speaker_id, difficulty_wer_percent.
+    A CSV value of 15.0 becomes 0.15. A WER above 100% is valid in ASR
+    (for example, due to insertions), so we do not cap values on load.
+
+    The caller must ensure this file came from TRAIN zero-shot evaluation.
     """
-    speaker_wer = {}
-    with Path(path).open(encoding="utf-8-sig", newline="") as file:
-        reader = csv.DictReader(file)
+    result: dict[str, float] = {}
+    with Path(path).open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source)
         if not reader.fieldnames or not {
             "speaker_id", "difficulty_wer_percent"
         }.issubset(reader.fieldnames):
-            raise ValueError("CSV must contain speaker_id and difficulty_wer_percent")
+            raise ValueError("WER CSV needs speaker_id and difficulty_wer_percent columns")
+
         for line_no, row in enumerate(reader, start=2):
-            speaker_id = (row.get("speaker_id") or "").strip()
-            if not speaker_id or speaker_id in speaker_wer:
-                raise ValueError(f"Missing/duplicate speaker on CSV line {line_no}")
+            speaker = (row.get("speaker_id") or "").strip()
+            if not speaker or speaker in result:
+                raise ValueError(f"Empty or duplicated speaker ID on WER CSV line {line_no}")
             try:
-                wer = float(row["difficulty_wer_percent"]) / 100
+                wer = float(row["difficulty_wer_percent"]) / 100.0
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"Invalid WER on CSV line {line_no}") from exc
             if not math.isfinite(wer) or wer < 0:
                 raise ValueError(f"Invalid WER on CSV line {line_no}")
-            speaker_wer[speaker_id] = wer
-    if not speaker_wer:
-        raise ValueError("Empty speaker WER CSV")
-    return speaker_wer
+            result[speaker] = wer
+
+    if not result:
+        raise ValueError("Speaker WER CSV is empty")
+    return result
 
 
-
-
-
-def _continuous_weights(
+def _validate_and_group(
     train_rows: Sequence[Mapping],
     speaker_wer: Mapping[str, float],
-    alpha: float,
-    epsilon: float,
-    max_wer: float,
-) -> list[float]:
-    """One recording weight: (epsilon + min(speaker_WER, max_wer)) ** alpha.
+    category_probs: Mapping[str, float] | None,
+) -> tuple[
+    dict[str, float],
+    list[tuple[str, str]],
+    dict[str, set[str]],
+    Counter[tuple[str, str]],
+]:
+    """Validate TRAIN-only metadata and count recordings per (category, speaker)."""
+    if not train_rows:
+        raise ValueError("Training manifest is empty")
+    if category_probs is None:
+        raise ValueError("category_probs is required for category-first sampling")
 
-    WER is a fraction (e.g. 0.15 = 15%). Each recording of the same speaker
-    gets the same weight. When alpha=0, recording weights are uniform.
-    """
-    if not math.isfinite(alpha) or alpha < 0:
-        raise ValueError("alpha must be finite and >= 0")
-    if not math.isfinite(epsilon) or epsilon <= 0:
-        raise ValueError("epsilon must be finite and > 0")
-    if not math.isfinite(max_wer) or max_wer <= 0:
-        raise ValueError("max_wer must be finite and > 0")
+    try:
+        shares = {str(name): float(value) for name, value in category_probs.items()}
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid category probability mapping") from exc
+    if not shares or any(
+        not name.strip() or not math.isfinite(value) or value <= 0
+        for name, value in shares.items()
+    ):
+        raise ValueError("Every configured category needs a positive finite probability")
+    if not math.isclose(math.fsum(shares.values()), 1.0, rel_tol=0, abs_tol=1e-9):
+        raise ValueError("Category probabilities must sum to 1")
 
-    weights = []
-    for i, row in enumerate(train_rows):
-        speaker_id = row.get("speaker_id")
-        if not speaker_id or speaker_id not in speaker_wer:
-            raise ValueError(f"Missing speaker ID / TRAIN WER at row {i}")
-        wer = float(speaker_wer[speaker_id])
+    pairs: list[tuple[str, str]] = []
+    by_category: dict[str, set[str]] = defaultdict(set)
+    counts: Counter[tuple[str, str]] = Counter()
+    missing_wer_rows = 0
+
+    for row_index, row in enumerate(train_rows):
+        if row.get("split", "train") != "train":
+            raise ValueError(f"Sampling accepts TRAIN rows only (row {row_index})")
+        speaker, category = row.get("speaker_id"), row.get("category")
+        if not isinstance(speaker, str) or not speaker.strip():
+            raise ValueError(f"Missing speaker_id at training row {row_index}")
+        if not isinstance(category, str) or not category.strip():
+            raise ValueError(f"Missing category at training row {row_index}")
+        speaker, category = speaker.strip(), category.strip()
+        pairs.append((category, speaker))
+        by_category[category].add(speaker)
+        counts[(category, speaker)] += 1
+        if speaker not in speaker_wer:
+            missing_wer_rows += 1
+
+    if set(by_category) != set(shares):
+        raise ValueError(
+            "TRAIN categories and category_probs differ. Explicitly filter/handle "
+            "unconfigured training categories during data preparation"
+        )
+    if missing_wer_rows:
+        raise ValueError(
+            f"TRAIN speaker WER missing for {missing_wer_rows} recording rows"
+        )
+    for speaker in set().union(*by_category.values()):
+        try:
+            wer = float(speaker_wer[speaker])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Non-numeric TRAIN speaker WER") from exc
         if not math.isfinite(wer) or wer < 0:
-            raise ValueError(f"Invalid speaker WER at row {i}")
-        weights.append((epsilon + min(wer, max_wer)) ** alpha)
-    return weights
+            raise ValueError("TRAIN speaker WER must be finite and nonnegative")
+
+    return shares, pairs, by_category, counts
 
 
-
-
-
-# =========== TO DO ====================
-def _hard_threshold_weights(
-    train_rows: Sequence[Mapping], speaker_wer: Mapping[str, float]
-) -> list[float]:
-    """TODO (teammate): implement the team's hard-threshold strategy.
-
-    Return ONE positive weight PER RECORDING, in train_rows order.
-    Decide the hard threshold and hard-group probability allocation together.
-    Do not build another DataLoader or apply category balancing here; the shared
-    functions below already handle normalization and category proportions.
-    """
-    raise NotImplementedError("hard_threshold is reserved for a teammate")
-
-
-
-
+def _hard_speaker_set(
+    speakers: set[str],
+    speaker_wer: Mapping[str, float],
+    hard_fraction: float,
+) -> set[str]:
+    """Hardest fraction of *retained TRAIN speakers*, with deterministic ties."""
+    if not math.isfinite(hard_fraction) or not 0 < hard_fraction < 1:
+        raise ValueError("hard_fraction must be strictly between 0 and 1")
+    n_hard = math.ceil(len(speakers) * hard_fraction)
+    if n_hard == len(speakers):
+        raise ValueError("Not enough speakers for both hard and other groups")
+    ranking = sorted(speakers, key=lambda s: (-float(speaker_wer[s]), s))
+    return set(ranking[:n_hard])
 
 
 def calculate_probabilities(
@@ -117,61 +168,104 @@ def calculate_probabilities(
     epsilon: float = 0.02,
     max_wer: float = 0.30,
     category_probs: Mapping[str, float] | None = None,
+    hard_fraction: float = DEFAULT_HARD_FRACTION,
+    hard_mass: float = DEFAULT_HARD_MASS,
 ) -> list[float]:
-    """Return P(i) for each recording, aligned to the original manifest order.
+    """Return one probability per TRAIN recording, in unchanged manifest order.
 
-    Without category balancing: P(i) = weight_i / sum_j(weight_j).
-    With category shares q_c: P(i) = q_c * weight_i / sum_{j in c}(weight_j).
+    Continuous:
+        w_s = (epsilon + min(WER_s, max_wer)) ** alpha
+        P(i) = q_c * [w_s / sum_{s' in S_c}(w_s')] / n_(s,c)
 
-    IMPORTANT: category_probs must be identical across BOTH strategies.
+    Hard threshold:
+        G = top ceil(hard_fraction * S) training speakers by WER
+        P(i) = q_c * [hard_mass / |G_c|] / n_(s,c), if s is hard
+             = q_c * [(1 - hard_mass) / |O_c|] / n_(s,c), otherwise
+
+    S_c: speakers with at least one eligible recording in category c.
+    G_c/O_c: hard/other speakers with recordings in category c.
+    n_(s,c): eligible recording count for speaker s in category c.
+
+    Both approaches: category first, speaker second, recording uniformly last.
+    All final probability sums/constraints are checked, not merely assumed.
     """
-    if not train_rows:
-        raise ValueError("Training rows are empty")
-    if any(row.get("split", "train") != "train" for row in train_rows):
-        raise ValueError("Sampler received a non-TRAIN recording")
+    shares, pairs, by_category, counts = _validate_and_group(
+        train_rows, speaker_wer, category_probs
+    )
+
+    # Conditional P(speaker | category). It must NOT scale with the number of
+    # recordings owned by that speaker.
+    speaker_given_category: dict[tuple[str, str], float] = {}
 
     if strategy == "continuous":
-        weights = _continuous_weights(train_rows, speaker_wer, alpha, epsilon, max_wer)
+        if not math.isfinite(alpha) or alpha < 0:
+            raise ValueError("alpha must be finite and >= 0")
+        if not math.isfinite(epsilon) or epsilon <= 0:
+            raise ValueError("epsilon must be finite and > 0")
+        if not math.isfinite(max_wer) or max_wer <= 0:
+            raise ValueError("max_wer must be finite and > 0")
+
+        for category, speakers in by_category.items():
+            weights = {
+                speaker: (epsilon + min(float(speaker_wer[speaker]), max_wer)) ** alpha
+                for speaker in speakers
+            }
+            total = math.fsum(weights[speaker] for speaker in sorted(speakers))
+            if not math.isfinite(total) or total <= 0:
+                raise ValueError("Continuous speaker weights are not finite/positive")
+            for speaker in speakers:
+                speaker_given_category[(category, speaker)] = weights[speaker] / total
+
     elif strategy == "hard_threshold":
-        weights = _hard_threshold_weights(train_rows, speaker_wer)
+        if not math.isfinite(hard_mass) or not 0 < hard_mass < 1:
+            raise ValueError("hard_mass must be strictly between 0 and 1")
+        all_speakers = set().union(*by_category.values())
+        hard = _hard_speaker_set(all_speakers, speaker_wer, hard_fraction)
+
+        for category, speakers in by_category.items():
+            hard_here = speakers & hard
+            other_here = speakers - hard
+            if not hard_here or not other_here:
+                raise ValueError(
+                    "Cannot enforce both category shares and hard/other mass: "
+                    f"category {category!r} has an empty hard or other speaker group. "
+                    "Check retained training speaker/category coverage."
+                )
+            for speaker in hard_here:
+                speaker_given_category[(category, speaker)] = hard_mass / len(hard_here)
+            for speaker in other_here:
+                speaker_given_category[(category, speaker)] = (1 - hard_mass) / len(other_here)
     else:
         raise ValueError("strategy must be 'continuous' or 'hard_threshold'")
 
-    if len(weights) != len(train_rows) or any(
-        not math.isfinite(w) or w <= 0 for w in weights
-    ):
-        raise ValueError("Strategy must return one positive, finite weight per row")
+    # Last stage: uniform recording conditional on its (speaker, category).
+    probabilities = [
+        shares[category] * speaker_given_category[(category, speaker)]
+        / counts[(category, speaker)]
+        for category, speaker in pairs
+    ]
 
-    if category_probs is None:
-        total = math.fsum(weights)
-        probabilities = [w / total for w in weights]
-    else:
-        shares = dict(category_probs)
-        if not shares or any(not math.isfinite(p) or p <= 0 for p in shares.values()):
-            raise ValueError("Each category probability must be positive and finite")
-        if not math.isclose(math.fsum(shares.values()), 1.0, abs_tol=1e-9):
-            raise ValueError("Category probabilities must sum to 1")
-        categories = [row.get("category") for row in train_rows]
-        if any(not isinstance(c, str) or not c.strip() for c in categories):
-            raise ValueError("Category-aware sampling requires category on every row")
-        if set(categories) != set(shares):
-            raise ValueError("category_probs must cover all and only TRAIN categories")
-        totals = defaultdict(float)
-        for category, weight in zip(categories, weights):
-            totals[category] += weight
-        probabilities = [
-            shares[category] * weight / totals[category]
-            for category, weight in zip(categories, weights)
-        ]
+    if any(not math.isfinite(p) or p <= 0 for p in probabilities):
+        raise ValueError("Every eligible recording must have positive finite probability")
+    if not math.isclose(math.fsum(probabilities), 1.0, rel_tol=0, abs_tol=1e-9):
+        raise ValueError("Final sampling probabilities must sum to one")
 
-    if not math.isclose(math.fsum(probabilities), 1.0, abs_tol=1e-8):
-        raise ValueError("Probabilities do not sum to 1")
+    # Assert final (not intermediate) category marginals for both strategies.
+    category_masses: dict[str, float] = defaultdict(float)
+    for (category, _), probability in zip(pairs, probabilities):
+        category_masses[category] += probability
+    for category, target in shares.items():
+        if not math.isclose(category_masses[category], target, rel_tol=0, abs_tol=1e-9):
+            raise ValueError("Final category probability constraint is violated")
+
+    if strategy == "hard_threshold":
+        actual_hard_mass = math.fsum(
+            p for (_, speaker), p in zip(pairs, probabilities) if speaker in hard
+        )
+        if not math.isclose(actual_hard_mass, hard_mass, rel_tol=0, abs_tol=1e-9):
+            raise ValueError("Final hard/other probability constraint is violated")
+
     return probabilities
-
-
-
-
-
 
 
 def build_sampler(
@@ -185,24 +279,34 @@ def build_sampler(
     max_wer: float = 0.30,
     category_probs: Mapping[str, float] | None = None,
     num_samples: int | None = None,
+    hard_fraction: float = DEFAULT_HARD_FRACTION,
+    hard_mass: float = DEFAULT_HARD_MASS,
 ):
-    """Build the PyTorch sampler that the shared Trainer will use.
+    """Build the shared PyTorch sampler without changing train.py.
 
-    Draws WITH replacement. One epoch defaults to len(train_rows) draws.
-    `train_rows` must be in exactly the same order as the Trainer's Dataset.
-    Exact resume requires Trainer-side sampler RNG state restoration.
+    Draws WITH replacement. Default draw count is len(train_rows).
+    The row order must be identical in this function and the Trainer Dataset.
+    A seeded generator makes fresh runs deterministic; exact checkpoint
+    resumption additionally needs sampler RNG-state checkpointing in train.py.
     """
     import torch
     from torch.utils.data import WeightedRandomSampler
 
     probabilities = calculate_probabilities(
-        train_rows, speaker_wer, strategy=strategy,
-        alpha=alpha, epsilon=epsilon, max_wer=max_wer,
+        train_rows,
+        speaker_wer,
+        strategy=strategy,
+        alpha=alpha,
+        epsilon=epsilon,
+        max_wer=max_wer,
         category_probs=category_probs,
+        hard_fraction=hard_fraction,
+        hard_mass=hard_mass,
     )
     draws = len(train_rows) if num_samples is None else num_samples
-    if not isinstance(draws, int) or draws <= 0:
+    if type(draws) is not int or draws <= 0:
         raise ValueError("num_samples must be a positive integer")
+
     return WeightedRandomSampler(
         weights=torch.tensor(probabilities, dtype=torch.double),
         num_samples=draws,
