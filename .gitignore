@@ -21,3 +21,9 @@ __pycache__/
 *.safetensors
 *.pt
 *.pth
+
+# SAP restricted material: never commit locally derived manifests or output.
+data/
+runs/
+*.env
+.env
