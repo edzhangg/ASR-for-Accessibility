@@ -1,0 +1,29 @@
+# Restricted manifests, transcripts, predictions, and checkpoints.
+data/pd_prepared/
+data/qwen_finetuning/
+runs/
+runs_*/
+checkpoints/
+
+# Sampling-weight CSVs contain speaker IDs.
+*sampling_weights*.csv
+weights_v*.csv
+
+# Local environments and caches.
+.venv*/
+__pycache__/
+*.pyc
+
+# Audio and model artifacts.
+*.wav
+*.flac
+*.mp3
+*.safetensors
+*.pt
+*.pth
+
+# SAP restricted material: never commit locally derived manifests or output.
+data/
+runs/
+*.env
+.env
